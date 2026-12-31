@@ -44,6 +44,141 @@ export const defaultConfig = Object.freeze({
   logFile: '',
 })
 
+
+/**
+ * Minimal native Schemastery-compatible Config schema, mirroring the
+ * dependency-free pattern other profile plugins use: Cordis validates via
+ * `Config["~standard"].validate`, and the host's config projector inspects
+ * `Symbol.for("schemastery")`, `type`, `meta` and `dict`. Declaring the
+ * fields here (with `volatile: true`) is what lets a settings edit reach
+ * the running plugin through `settings/document-updated` instead of
+ * waiting for a restart.
+ */
+const native = (type, meta, extra = {}) => ({
+  [Symbol.for('schemastery')]: true,
+  type,
+  meta,
+  ...extra,
+  toJSON() {
+    const result = { type: this.type, meta: { ...this.meta } }
+    if (this.dict) result.dict = this.dict
+    return result
+  },
+})
+
+const standard = (validate) => ({
+  version: 1,
+  vendor: 'schemastery',
+  validate(value) {
+    try {
+      return { value: validate(value) }
+    } catch (error) {
+      return { issues: [{ message: error?.message ?? String(error) }] }
+    }
+  },
+})
+
+const activitySchema = native('string', {
+  default: defaultConfig.activity,
+  volatile: true,
+  description: 'Recency basis: prompt / any / agent-first',
+})
+activitySchema['~standard'] = standard((value) => {
+  if (value === undefined || value === null) return defaultConfig.activity
+  if (typeof value !== 'string' || !['prompt', 'any', 'agent-first'].includes(value)) {
+    throw new Error(`activity must be one of: prompt, any, agent-first`)
+  }
+  return value
+})
+
+const scopeSchema = native('string', {
+  default: defaultConfig.scope,
+  volatile: true,
+  description: 'Participation scope: all / outermost',
+})
+scopeSchema['~standard'] = standard((value) => {
+  if (value === undefined || value === null) return defaultConfig.scope
+  if (typeof value !== 'string' || !['all', 'outermost'].includes(value)) {
+    throw new Error(`scope must be one of: all, outermost`)
+  }
+  return value
+})
+
+const debounceMsSchema = native('number', {
+  default: defaultConfig.debounceMs,
+  volatile: true,
+  description: 'Debounce window in milliseconds',
+})
+debounceMsSchema['~standard'] = standard((value) => {
+  if (value === undefined || value === null) return defaultConfig.debounceMs
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new Error(`debounceMs must be a non-negative integer, got ${String(value)}`)
+  }
+  return value
+})
+
+const enabledSchema = native('boolean', { default: defaultConfig.enabled, description: 'Enable automatic reordering' })
+enabledSchema['~standard'] = standard((value) => (typeof value === 'boolean' ? value : defaultConfig.enabled))
+
+const announceToAgentSchema = native('boolean', { default: defaultConfig.announceToAgent, description: 'Announce the plugin to the agent' })
+announceToAgentSchema['~standard'] = standard((value) => (typeof value === 'boolean' ? value : defaultConfig.announceToAgent))
+
+const logFileSchema = native('string', { default: defaultConfig.logFile, description: "Round-log path; '' = default log file, 'off' = disabled" })
+logFileSchema['~standard'] = standard((value) => (typeof value === 'string' ? value : defaultConfig.logFile))
+
+export const Config = native('object', { default: { ...defaultConfig } }, {
+  dict: {
+    enabled: enabledSchema,
+    debounceMs: debounceMsSchema,
+    announceToAgent: announceToAgentSchema,
+    activity: activitySchema,
+    scope: scopeSchema,
+    logFile: logFileSchema,
+  },
+  '~standard': standard((value) => {
+    if (value === undefined || value === null) return { ...defaultConfig }
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('Config must be an object')
+    }
+    const out = { ...defaultConfig }
+    for (const [key, schema] of Object.entries({
+      enabled: enabledSchema,
+      debounceMs: debounceMsSchema,
+      announceToAgent: announceToAgentSchema,
+      activity: activitySchema,
+      scope: scopeSchema,
+      logFile: logFileSchema,
+    })) {
+      const result = schema['~standard'].validate(value[key])
+      if (result.issues) return { issues: result.issues }
+      out[key] = result.value
+    }
+    return out
+  }),
+})
+
+/**
+ * Read the live config values. A volatile Config reference exposes either
+ * a whole-document `.get()` or per-field `.get()` accessors; a plain
+ * composition-entry object has plain values. Either way the result is a
+ * plain object merged over `defaultConfig`.
+ */
+function readLiveConfig(config) {
+  let raw = config ?? {}
+  if (typeof raw?.get === 'function') {
+    try { raw = raw.get() ?? {} } catch { raw = {} }
+  }
+  const plain = {}
+  for (const key of Object.keys(defaultConfig)) {
+    // Only read keys actually present, so a missing key keeps its default
+    // while an explicitly passed undefined still reaches the validators.
+    if (raw === null || typeof raw !== 'object' || !(key in raw)) continue
+    const field = raw[key]
+    plain[key] = typeof field?.get === 'function' ? field.get() : field
+  }
+  return { ...defaultConfig, ...plain }
+}
+
 /** Keep the package from being applied twice in one process (bundle row +
  * plugin-add row / HMR reload can otherwise load it twice). Shares the same
  * Symbol.for registry key the host's web UI uses for mounted-plugin dedupe. */
@@ -111,8 +246,8 @@ function logFileOf(value) {
  * @returns {string} 'prompt' or 'any'.
  */
 function activityOf(value) {
-  if (value !== 'prompt' && value !== 'any') {
-    throw new TypeError(`dsh-workspace-auto-sort: activity must be 'prompt' or 'any', got ${String(value)}`)
+  if (value !== 'prompt' && value !== 'any' && value !== 'agent-first') {
+    throw new TypeError(`dsh-workspace-auto-sort: activity must be 'prompt', 'any', or 'agent-first', got ${String(value)}`)
   }
   return value
 }
@@ -138,11 +273,14 @@ function scopeOf(value) {
 export const apply = mountOnce('@dsh-plugins/dsh-workspace-auto-sort', applyImpl)
 
 function applyImpl(ctx, config = {}) {
-  const resolved = { ...defaultConfig, ...(config ?? {}) }
-  const debounceMs = debounceMsOf(resolved.debounceMs)
-  const activity = activityOf(resolved.activity)
-  const scope = scopeOf(resolved.scope)
-  const logPath = logFileOf(resolved.logFile)
+  // Mutable on purpose: a settings edit re-reads through readLiveConfig()
+  // and refreshConfig() below, so activity/scope/debounceMs/logPath change
+  // without a restart. The initial read goes through the same path.
+  let resolved = readLiveConfig(config)
+  let debounceMs = debounceMsOf(resolved.debounceMs)
+  let activity = activityOf(resolved.activity)
+  let scope = scopeOf(resolved.scope)
+  let logPath = logFileOf(resolved.logFile)
   const logger = safeLogger(ctx)
 
   /** Fire-and-forget append of one round-record line; logging never throws. */
@@ -184,6 +322,32 @@ function applyImpl(ctx, config = {}) {
   let timer
   let warnedRegistryMissing = false
   let reorderChain = Promise.resolve()
+
+  /**
+   * Re-read the live config and adopt the new values. Called on
+   * `settings/document-updated` so a settings edit takes effect in the
+   * running host; a bad value keeps the previous one and logs loudly.
+   */
+  function refreshConfig() {
+    try {
+      const next = readLiveConfig(config)
+      const nextDebounceMs = debounceMsOf(next.debounceMs)
+      const nextActivity = activityOf(next.activity)
+      const nextScope = scopeOf(next.scope)
+      const nextLogPath = logFileOf(next.logFile)
+      resolved = next
+      debounceMs = nextDebounceMs
+      activity = nextActivity
+      scope = nextScope
+      logPath = nextLogPath
+      stats.activity = activity
+      stats.enabled = resolved.enabled !== false
+      logger.info?.(`dsh-workspace-auto-sort: config refreshed (activity ${activity}, scope ${scope}, debounce ${debounceMs}ms)`)
+      schedule()
+    } catch (error) {
+      logger.warn?.(`dsh-workspace-auto-sort: config refresh failed, keeping previous values: ${String(error)}`)
+    }
+  }
 
   /** Live workspace projection for planning and status reporting. */
   const currentWorkspaces = () => {
@@ -296,6 +460,28 @@ function applyImpl(ctx, config = {}) {
     const time = typeof event?.time === 'number' && Number.isFinite(event.time)
       ? event.time
       : Date.now()
+    // 'agent-first' basis: only a completed turn (`turn/end`) counts as an
+    // agent reply — mid-turn assistant messages, tool results and streams
+    // do not move the sidebar. A user message is the second rank. The tier
+    // is folded into the stored score above any epoch-ms value, so
+    // rankWorkspace's plain max comparison already implements tier-then-time.
+    if (activity === 'agent-first') {
+      let tier = 0
+      if (event?.type === 'turn/end') tier = 2
+      else if (event?.type === 'user/message' && event?.data?.source?.kind === 'user') tier = 1
+      if (tier === 0) {
+        stats.otherIgnored += 1
+        return
+      }
+      const score = tier * 1_000_000_000_000_000 + time
+      if ((lastActivity.get(id) ?? Number.NEGATIVE_INFINITY) >= score) {
+        stats.staleIgnored += 1
+        return
+      }
+      lastActivity.set(id, score)
+      schedule()
+      return
+    }
     if ((lastActivity.get(id) ?? Number.NEGATIVE_INFINITY) >= time) {
       stats.staleIgnored += 1
       return
@@ -322,6 +508,12 @@ function applyImpl(ctx, config = {}) {
         // scope filtering: workspace recency must observe agent-scoped and
         // main sessions alike.
         disposers.push(ctx.on('session/event', onSessionEvent, { global: true }))
+        // Volatile config edits do not restart the plugin; re-read and
+        // re-plan so a settings change applies immediately.
+        disposers.push(ctx.on('settings/document-updated', (ns) => {
+          if (ns !== 'workspace-auto-sort') return
+          refreshConfig()
+        }))
       }
       const { routes } = makeRoutes({ getStatus, runReorder })
       for (const route of routes) disposers.push(ctx.webServer.register(route))
